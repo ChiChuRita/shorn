@@ -136,11 +136,10 @@ const cases: readonly Case[] = [
     invalid: ["1", null],
   },
   {
-    // Zod is left out on purpose: `z.number()` is finite-only, so Infinity never
-    // reaches the encoder from it. The other two pass it straight through.
+    // Zod 4 and ArkType 3 both make `number` finite-only, so Infinity never reaches the
+    // encoder from them. Valibot passes it straight through.
     name: "non-finite float64",
     valibot: val(v.number()),
-    arktype: type("number"),
     values: [Infinity, -Infinity],
   },
   {
@@ -1050,7 +1049,7 @@ describe("wire digest over the whole matrix", () => {
    * That is the point: decide whether any byte moved, then update the digest in the same
    * commit as whatever answers it.
    */
-  const VENDOR_WIRE_DIGEST = "823e98e1e284a474";
+  const VENDOR_WIRE_DIGEST = "fe51a96c29049691";
 
   it("hashes to a pinned value", () => {
     const lines: string[] = [];
