@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.2
+
+**Same bytes.** Every payload and fingerprint from 0.8.0 and 0.8.1 is unchanged.
+
+### Fixes
+
+- **JSON Pointer `$ref` resolution checks own properties only.** A fetched or hand-written JSON Schema holding `{ "$ref": "#/__proto__" }` walked onto `Object.prototype` and compiled as `any` instead of refusing. Inherited properties such as `#/__proto__` and `#/constructor/prototype` now throw `JSON Schema reference "…" does not resolve`.
+- **Callable `structure` arguments are accepted.** `compile(schema, structure)` checked `typeof structure === "object"`, which rejected callable Standard JSON Schema implementations such as ArkType when passed as the second argument.
+- **`EncodeError.path` descends into `z.any()` and `z.unknown()`.** A failure inside a dynamic array or plain object now reports the full nested path (for example `meta.items[1].bad`) rather than stopping at the dynamic field.
+- **`encodeInto` no longer allocates on target release.** Releasing a non-retained or overflowed target buffer reuses a shared empty array and skips pool cleanup on unpooled re-entrant calls.
+
+### Performance and internals
+
+- **Nested closed objects skip the shared encoder dispatcher.** A generated record encoder now calls a nested closed `ObjectSchema`'s generated encoder directly rather than going through `ObjectSchema.prototype._encode`, keeping the call site monomorphic when many object schemas are loaded (nested event encode up ~10% on the regression fixture).
+- **Simpler `EnumSchema`, `DateSchema`, `DateTimeSchema`, and `DynamicSchema`.** `EnumSchema` scans its sorted values directly instead of allocating a `Map` per schema, and the rich/dynamic schemas stop allocating private helper schema instances per field.
+- **Verified against ArkType 3.0.2.** Every wire shape, fingerprint, and refusal holds unchanged under ArkType 3.
+
+### Cost
+
+`m` moves from 6.48 KB to 6.51 KB gzip (+28 B), and `compile` from 12.64 KB to 12.73 KB gzip (+85 B).
+
 ## 0.8.1
 
 **Same bytes.** Every payload and fingerprint from 0.8.0 is unchanged. This release wins back a slowdown 0.8.0 shipped, and corrects its notes.
