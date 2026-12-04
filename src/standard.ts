@@ -648,10 +648,13 @@ function resolvePointer(document: JsonSchema, pointer: string): JsonSchema {
   let node: unknown = document;
   for (const segment of pointer.slice(2).split("/")) {
     // `~1` before `~0`, as RFC 6901 requires: the other order turns `~01` into `/`.
-    node = asSchema(node)[segment.replace(/~1/g, "/").replace(/~0/g, "~")];
-    if (node === undefined) {
+    // Own properties only, or `#/__proto__` walks onto `Object.prototype` and compiles as `any`.
+    const current = asSchema(node);
+    const key = segment.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (!Object.hasOwn(current, key) || current[key] === undefined) {
       throw new EncodeError(`JSON Schema reference ${JSON.stringify(pointer)} does not resolve`);
     }
+    node = current[key];
   }
   return asSchema(node);
 }

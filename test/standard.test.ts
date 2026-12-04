@@ -1643,6 +1643,13 @@ describe("Standard Schema adapter", () => {
       const dangling = () => compile(z.any(), structure("#/$defs/missing"));
       expect(dangling).toThrow(EncodeError);
       expect(dangling).toThrow('JSON Schema reference "#/$defs/missing" does not resolve');
+      // Inherited Object.prototype properties must not resolve as schema nodes either.
+      expect(() => compile(z.any(), structure("#/__proto__"))).toThrow(
+        'JSON Schema reference "#/__proto__" does not resolve',
+      );
+      expect(() => compile(z.any(), structure("#/constructor/prototype"))).toThrow(
+        'JSON Schema reference "#/constructor/prototype" does not resolve',
+      );
       // The same document with a pointer that resolves compiles, so each refusal above is
       // its pointer's alone.
       expect([...compile(z.any(), structure("#/$defs/name")).encode({ name: "x" })]).toEqual([1, 120]);
