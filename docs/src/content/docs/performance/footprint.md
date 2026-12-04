@@ -12,15 +12,15 @@ An esbuild-minified browser bundle for each codec API as imported. Validation li
 | Codec | Minified | Gzip |
 | --- | ---: | ---: |
 | @msgpack/msgpack | 21.20 KB | 5.93 KB |
-| **shorn `m`** (wire codec) | **21.19 KB** | **6.48 KB** |
+| **shorn `m`** (wire codec) | **21.23 KB** | **6.51 KB** |
 | msgpackr | 27.59 KB | 10.39 KB |
 | cbor-x | 29.61 KB | 10.99 KB |
-| shorn `compile` (validating) | 40.09 KB | 12.64 KB |
+| shorn `compile` (validating) | 40.27 KB | 12.73 KB |
 | protobufjs/light | 89.15 KB | 26.08 KB |
 
-`@msgpack/msgpack` is the smallest measured gzipped. shorn's wire codec is 9% larger gzipped, 555 bytes, though 10 bytes smaller minified. What that 555 bytes buys is native `Date`, `bigint`, `Set` and `Map` on the `m` namespace, which no other row has. What those four builders cost on their own was not measured in this run, so no figure for them is published here.
+`@msgpack/msgpack` is the smallest measured gzipped. shorn's wire codec is 10% larger gzipped, 582 bytes, and 27 bytes larger minified. What that 582 bytes buys is native `Date`, `bigint`, `Set` and `Map` on the `m` namespace, which no other row has. What those four builders cost on their own was not measured in this run, so no figure for them is published here.
 
-`compile` is 95% larger than `m` gzipped because it validates on encode and decode, which no other row does, and it sits about 2.2 KB over msgpackr and 1.7 KB over cbor-x, which validate nothing. Compare the row that matches what you ship.
+`compile` is 95% larger than `m` gzipped because it validates on encode and decode, which no other row does, and it sits about 2.3 KB over msgpackr and 1.7 KB over cbor-x, which validate nothing. Compare the row that matches what you ship.
 
 `avsc` needs a browser `stream` polyfill and SchemaPack needs a `buffer` polyfill, so neither has a comparable zero-polyfill result.
 
@@ -28,15 +28,15 @@ An esbuild-minified browser bundle for each codec API as imported. Validation li
 
 | import set | minified | gzip | this row adds |
 | --- | ---: | ---: | ---: |
-| `compile` | 40,091 | 12,645 | |
-| + `m` | 40,756 | 12,825 | 180 gzip |
-| + `safeEncode` / `safeDecode` | 41,055 | 12,908 | 83 gzip |
-| + `encodeAsync` / `decodeAsync` | 41,610 | 13,081 | 173 gzip |
-| + `fingerprinted` | 43,103 | 13,559 | 478 gzip |
-| + `encodeInto` | 43,767 | 13,800 | 241 gzip |
-| everything | 44,950 | 14,155 | 355 gzip |
+| `compile` | 40,273 | 12,731 | |
+| + `m` | 40,937 | 12,912 | 181 gzip |
+| + `safeEncode` / `safeDecode` | 41,236 | 13,004 | 92 gzip |
+| + `encodeAsync` / `decodeAsync` | 41,791 | 13,177 | 173 gzip |
+| + `fingerprinted` | 43,284 | 13,651 | 474 gzip |
+| + `encodeInto` | 43,956 | 13,891 | 240 gzip |
+| everything | 45,139 | 14,238 | 347 gzip |
 
-**Only code that imports a feature pays for it.** Fingerprinting is the most expensive single import at 478 gzip bytes, and a bundle that never calls `fingerprinted()` never carries it. `valibotOverride` is in the last row only. `m` is one object, so importing it keeps all of its builders.
+**Only code that imports a feature pays for it.** Fingerprinting is the most expensive single import at 474 gzip bytes, and a bundle that never calls `fingerprinted()` never carries it. `valibotOverride` is in the last row only. `m` is one object, so importing it keeps all of its builders.
 
 These numbers grow as schema coverage grows. What each release spent, and on what, is in the [changelog](https://github.com/ChiChuRita/shorn/blob/main/CHANGELOG.md). Add the size of your validator if it is not already part of the application.
 
