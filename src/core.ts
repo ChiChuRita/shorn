@@ -18,7 +18,7 @@ const SLICE_COPY_LIMIT = 16;
 
 /**
  * The one total order behind every canonical wire decision. UTF-16 code-unit order,
- * which is `Array.prototype.sort`'s default and the reason no comparator is passed , 
+ * which is `Array.prototype.sort`'s default and the reason no comparator is passed:
  * every caller sorts strings, where the default's string coercion is a no-op. Swapping
  * in `localeCompare`, `Intl.Collator`, code points or case folding changes the bytes of
  * every object and every string enum. Named members only; tuple and array elements
@@ -82,6 +82,22 @@ function tagOf(value: unknown): string {
  */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Plain objects only, across realms: anything with a prototype of its own (Date, Map,
+ * class instance) sits on `Object.prototype` and is excluded. Every realm's own
+ * `Object.prototype` has a null prototype, so one extra `getPrototypeOf` separates
+ * cross-realm plain objects from rich types without taxing the same-realm fast path.
+ */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  const prototype = Object.getPrototypeOf(value) as object | null;
+  return (
+    prototype === Object.prototype ||
+    prototype === null ||
+    Object.getPrototypeOf(prototype) === null
+  );
 }
 
 function isSet(value: unknown): value is Set<unknown> {
@@ -537,6 +553,9 @@ export class Writer {
 const pooledWriter = new Writer();
 let pooledWriterBusy = false;
 
+/** Reusable empty placeholder so `encodeInto` never allocates when releasing a target. */
+let emptyBytes: Uint8Array | undefined;
+
 /**
  * The Writer `encodeInto` reuses, created by the first call so a bundle that never
  * imports the function never holds one. Pooled and guarded as `pooledWriter` is, for
@@ -624,13 +643,15 @@ export function encodeInto<T>(codec: Schema<T>, value: T, target: Uint8Array, of
   } catch (error) {
     throw withPath(error, codec, value);
   } finally {
-    // A target larger than the pool keeps, or a buffer grown past one, is let go for
-    // `reset`'s reason: a one-off frame must not stay pinned to a module-level Writer.
-    if (open.buffer !== target || !targetRetained) {
-      open.buffer = new Uint8Array(0);
-      open.view = undefined;
+    if (pooled) {
+      // A target larger than the pool keeps, or a buffer grown past one, is let go for
+      // `reset`'s reason: a one-off frame must not stay pinned to a module-level Writer.
+      if (open.buffer !== target || !targetRetained) {
+        open.buffer = emptyBytes ??= new Uint8Array(0);
+        open.view = undefined;
+      }
+      targetWriterBusy = false;
     }
-    if (pooled) targetWriterBusy = false;
   }
 }
 
@@ -1282,7 +1303,6 @@ export class LiteralSchema<T extends string | number | boolean | null> extends S
 
 export class EnumSchema<T extends readonly [EnumValue, ...EnumValue[]]> extends Schema<T[number]> {
   private readonly values: T;
-  private readonly indexes: Map<EnumValue, number>;
 
   constructor(values: T) {
     super();
@@ -1290,25 +1310,19 @@ export class EnumSchema<T extends readonly [EnumValue, ...EnumValue[]]> extends 
       throw new EncodeError("Enum values must be unique");
     }
     this.values = canonicalEnumOrder(values) as unknown as T;
-    this.indexes = new Map(this.values.map((value, index) => [value, index]));
     // An enum that lists null decodes to null, so `nullable()` over it would give null
     // two encodings.
     this._yieldsNull = this.values.includes(null);
   }
 
   _encode(writer: Writer, value: T[number]): void {
-    const index = this.indexes.get(value);
-    // The second test is `LiteralSchema`'s `Object.is`, and a Map is why it is needed
-    // here: keys compare with SameValueZero, so `-0` finds the `0` member, is written as
-    // that member's index and reads back as `0`.
-    //
-    // `value === 0` leads, and it is not redundant: it is what keeps the call off the
-    // hot path. Comparing the member instead, `!Object.is(this.values[index], value)`,
-    // reads a field and calls on every encode and measured **-12%** on the unchecked
-    // person fixture, whose one enum field is a third of the record. A `-0` against an
-    // enum with no `0` member is already `index === undefined`, so this second test only
-    // ever decides the case it is here for.
-    if (index === undefined || (value === 0 && Object.is(value, -0))) {
+    // Linear scan via `indexOf`, not a `Map`: most enums have a handful of members, so
+    // skipping the `Map` simplifies construction, shrinks the bundle, and avoids a hash
+    // lookup per encode. `value === 0` leads the `-0` guard so `Object.is` stays off
+    // every non-zero value: `-0 === 0` is true, so without it `-0` would match `0` and
+    // decode back as `0`.
+    const index = this.values.indexOf(value);
+    if (index < 0 || (value === 0 && Object.is(value, -0))) {
       throw new EncodeError(
         `Unknown enum value ${Object.is(value, -0) ? "-0" : text(value)}`,
       );
@@ -1340,10 +1354,9 @@ function rejectUuid(value: unknown): never {
 }
 
 /**
- * Every byte as its two lowercase hex characters, built by the first UUID decoded rather
- * than at load. A module-level `Array.from` is a call a bundler has to keep, and keeping
- * it cost an `m`-only bundle 114 gzip bytes for a table nothing in it can reach; an
- * unassigned `let` and a function only `UuidSchema` calls leave with the class.
+ * Every byte as its two lowercase hex characters, built lazily on first UUID or bigint
+ * decode rather than at import. A module-level `Array.from` runs eagerly at load and
+ * stays in bundles even when neither decoder is called.
  */
 let hexPairs: string[] | undefined;
 
@@ -1410,15 +1423,13 @@ const MAX_DATE_MS = 8.64e15;
  * A `Date` as its epoch milliseconds, ZigZag varint like an `int`: at most 6 bytes from
  * 1900-04-26T08:12:24.448Z through 2039-09-07T15:47:35.551Z, where the ZigZag stays
  * under 2^42, fewer near 1970, 7 or more outside that range, and exact, since a Date
- * holds nothing finer than a millisecond. Delegated to `IntSchema` rather than to
- * `writer.varuint` directly because the ZigZag of a date near either end of the range
- * leaves the safe-integer range, and that class already has the BigInt tail for it.
+ * holds nothing finer than a millisecond. Reuses `IntSchema.prototype` because the
+ * ZigZag of a date near either end of the range leaves the safe-integer range and needs
+ * the BigInt tail.
  *
  * Invalid Date is refused: its time value is NaN, which no integer holds.
  */
 export class DateSchema extends Schema<Date> {
-  private readonly ints = new IntSchema();
-
   _encode(writer: Writer, value: Date): void {
     // The tag can be forged with `Symbol.toStringTag`, and a forgery has no `getTime`;
     // without the third test the call below escaped as a TypeError rather than this.
@@ -1432,11 +1443,11 @@ export class DateSchema extends Schema<Date> {
     }
     const ms = value.getTime();
     if (Number.isNaN(ms)) throw new EncodeError("Expected a valid Date, received an Invalid Date");
-    this.ints._encode(writer, ms);
+    IntSchema.prototype._encode(writer, ms);
   }
 
   _decode(reader: Reader): Date {
-    const ms = this.ints._decode(reader);
+    const ms = IntSchema.prototype._decode(reader);
     if (ms > MAX_DATE_MS || ms < -MAX_DATE_MS) {
       throw new DecodeError(`Date value ${ms} is out of range`, reader.position);
     }
@@ -1454,24 +1465,23 @@ export class DateSchema extends Schema<Date> {
  * other spelling would make `decode(encode(x))` differ from `x`.
  */
 export class DateTimeSchema extends Schema<string> {
-  private readonly dates = new DateSchema();
-
   _encode(writer: Writer, value: string): void {
     if (typeof value !== "string") {
       throw new EncodeError(`Expected an ISO-8601 date-time string, received ${typeof value}`);
     }
     // `toISOString` throws on an Invalid Date, so the NaN test has to come first.
     const date = new Date(value);
-    if (Number.isNaN(date.getTime()) || date.toISOString() !== value) {
+    const ms = date.getTime();
+    if (Number.isNaN(ms) || date.toISOString() !== value) {
       throw new EncodeError(
         `Expected a canonical ISO-8601 date-time (the toISOString() spelling), received ${value}`,
       );
     }
-    this.dates._encode(writer, date);
+    IntSchema.prototype._encode(writer, ms);
   }
 
   _decode(reader: Reader): string {
-    return this.dates._decode(reader).toISOString();
+    return DateSchema.prototype._decode(reader).toISOString();
   }
 }
 
@@ -1560,7 +1570,7 @@ export class ArraySchema<T> extends Schema<T[]> {
     //
     // One refusal for both: the cause is the one thing and the ceiling is the one number,
     // and a second message with a second throw measured 56 gzip bytes. What a zero-width
-    // element *is* moved to `api/errors.md`, which costs a reader nothing at runtime , 
+    // element *is* moved to `api/errors.md`, which costs a reader nothing at runtime:
     // naming the three shapes here was 28 of the 91 gzip bytes this whole guard spends.
     const slots = length === undefined ? Infinity : length * (1 + item._slots);
     if (slots > MAX_COLLECTION_LENGTH) {
@@ -1954,7 +1964,7 @@ const MAX_RECURSION_DEPTH = 256;
  *
  * `_minWidth` stays the inherited 1, and that is exact enough to keep every allocation
  * guard sound. An inhabited cycle has to be escapable, and the only ways out are an
- * optional field, a nullable marker, an array count, a record count or a union index , 
+ * optional field, a nullable marker, an array count, a record count or a union index:
  * each of which costs a byte inside the definition. So one byte is a true lower bound,
  * and computing a tighter one would mean a second implementation of every container's
  * width rule. A definition with *no* way out has no finite value at all; rather than
@@ -2049,9 +2059,6 @@ export class DynamicSchema extends Schema<unknown> {
   // Self-referential for the two container tags, so the element budget, collection
   // ceiling, canonical key order and `__proto__` store all come from the schemas that
   // already have them.
-  private readonly integers = new IntSchema();
-  private readonly floats = new Float64Schema();
-  private readonly strings = new StringSchema();
   private readonly values: ArraySchema<unknown> = new ArraySchema(this);
   private readonly entries: RecordSchema<unknown> = new RecordSchema(this);
   private depth = 0;
@@ -2092,43 +2099,32 @@ export class DynamicSchema extends Schema<unknown> {
         // way to hold the sign, so it would come back as `0`.
         if (Number.isSafeInteger(value) && !Object.is(value, -0)) {
           writer.byte(3);
-          return this.integers._encode(writer, value);
+          return IntSchema.prototype._encode(writer, value);
         }
         writer.byte(4);
-        return this.floats._encode(writer, value);
+        return writer.float64(value);
       case "string":
         writer.byte(5);
-        return this.strings._encode(writer, value);
+        return writer.string(value);
       case "object": {
         if (Array.isArray(value)) {
           writer.byte(6);
           return this.nested(() => this.values._encode(writer, value));
         }
-        // Anything with a prototype of its own is a rich type wearing an object's shape:
-        // a Date, a Map, a class instance, and would go on the wire as `{}`.
-        //
-        // The third test is realm tolerance, for `isUint8Array`'s reason: a plain object
-        // from a `node:vm` context, an iframe or a worker carries *that* realm's
-        // `Object.prototype`, which fails `!==` here and was refused rather than encoded.
-        // Every realm's `Object.prototype` is an object whose own prototype is null,
-        // while a rich type's never is: `Date.prototype` and a class's `prototype` both
-        // sit on `Object.prototype`, so one more step separates them. It runs only once
-        // the two cheap identity checks have missed, so a same-realm object pays nothing.
-        const prototype = Object.getPrototypeOf(value) as object | null;
-        if (
-          prototype !== Object.prototype &&
-          prototype !== null &&
-          Object.getPrototypeOf(prototype) !== null
-        ) {
-          break;
-        }
+        if (!isPlainObject(value)) break;
         writer.byte(7);
-        return this.nested(() => this.entries._encode(writer, value as Record<string, unknown>));
+        return this.nested(() => this.entries._encode(writer, value));
       }
     }
     throw new EncodeError(
       `Cannot encode ${value instanceof Object ? (value.constructor?.name ?? "this value") : typeof value} as a dynamic value; a dynamic value holds null, a boolean, a number, a string, an array, or a plain object`,
     );
+  }
+
+  override _failingChild(value: unknown): FailingChild | undefined {
+    if (Array.isArray(value)) return this.values._failingChild(value);
+    if (isPlainObject(value)) return this.entries._failingChild(value);
+    return undefined;
   }
 
   _decode(reader: Reader): unknown {
@@ -2141,16 +2137,16 @@ export class DynamicSchema extends Schema<unknown> {
       case 2:
         return true;
       case 3:
-        return this.integers._decode(reader);
+        return IntSchema.prototype._decode(reader);
       case 4: {
-        const value = this.floats._decode(reader);
+        const value = reader.float64();
         if (Number.isSafeInteger(value) && !Object.is(value, -0)) {
           throw new DecodeError("Non-canonical dynamic number", reader.position);
         }
         return value;
       }
       case 5:
-        return this.strings._decode(reader);
+        return reader.string();
       case 6:
         return this.nested(() => this.values._decode(reader), reader);
       case 7:
@@ -2374,13 +2370,26 @@ function buildRecordEncoder(
 ): ((writer: Writer, value: Record<string, unknown>) => void) | undefined {
   try {
     // `EncodeError` arrives as argument `x` rather than a capture: a wrapper closure
-    // would be one creation site shared by every schema: the megamorphism this exists
+    // would be one creation site shared by every schema, the megamorphism this exists
     // to avoid.
     const [parameters, args] = recordParts(fields, EncodeError);
+    // A field holding a closed object calls that object's generated encoder directly,
+    // handed in as the field's argument instead of the schema, skipping
+    // `ObjectSchema.prototype._encode`'s shared `this.encoder(...)` site (which goes
+    // megamorphic once many object schemas are loaded). The dispatcher does nothing
+    // else for such a field, so bytes and errors are identical.
+    const emit = (index: number, expr: string): string => {
+      const schema = fields[index]![1];
+      if (schema instanceof ObjectSchema && schema.encoder && !schema.rejectUnknown) {
+        args[index * 2 + 2] = schema.encoder;
+        return `s${index}(w,${expr})`;
+      }
+      return `s${index}._encode(w,${expr})`;
+    };
     const guard = `if(typeof v!=="object"||v===null||Array.isArray(v))throw new x("Expected an object")`;
     let body: string;
     if (optionalCount === 0) {
-      body = `${guard};${fields.map((_, index) => `s${index}._encode(w,v[k${index}])`).join(";")}`;
+      body = `${guard};${fields.map((_, index) => emit(index, `v[k${index}]`)).join(";")}`;
     } else {
       const optionals = fields
         .map((field, index) => ({ field, index }))
@@ -2396,8 +2405,8 @@ function buildRecordEncoder(
       });
       const writes = fields.map((field, index) =>
         field[2] < 0
-          ? `s${index}._encode(w,v[k${index}])`
-          : `if(o${index}!==undefined)s${index}._encode(w,o${index})`,
+          ? emit(index, `v[k${index}]`)
+          : `if(o${index}!==undefined)${emit(index, `o${index}`)}`,
       );
       body = `${guard};${hoist};${bitmap.join(";")};${writes.join(";")}`;
     }
@@ -2418,22 +2427,23 @@ export class ObjectSchema<S extends Shape> extends Schema<ObjectOutput<S>> {
   private readonly optionalCount: number;
   /** Bytes the presence bitmap occupies, and 0 when the shape has no optionals. */
   private readonly bitmapWidth: number;
-  private readonly encoder:
+  /** @internal */
+  readonly encoder:
     | ((writer: Writer, value: Record<string, unknown>) => void)
     | undefined;
 
   constructor(
     shape: S,
-    private readonly rejectUnknown = false,
+    /** @internal */
+    readonly rejectUnknown = false,
     /**
      * The open half of an open object: undeclared keys follow the declared fields
      * through here, a `RecordSchema` in practice.
      *
      * Handed in already built rather than constructed here, which is the only reason
-     * `m` still tree-shakes `RecordSchema` away: one `new RecordSchema(...)` in this
-     * constructor cost every `m`-only bundle 491 gzip bytes for a shape it cannot
-     * express. Undefined for a closed object, which is also what keeps the generated
-     * encoder and decoder, both of which would drop the tail, off an open shape.
+     * `m` still tree-shakes `RecordSchema` away. Undefined for a closed object, which
+     * is also what keeps the generated encoder and decoder, both of which would drop
+     * the tail, off an open shape.
      */
     protected readonly tail?: Schema<Record<string, unknown>>,
   ) {
@@ -2755,7 +2765,8 @@ export const m = {
   map: <K, V>(key: Schema<K>, value: Schema<V>): Schema<Map<K, V>> => new MapSchema(key, value),
   // No rest parameter, deliberately: `TupleSchema` takes one and `compile` uses it, but
   // typing it on `m` means a variadic return type and two casts to reach it.
-  // `RecordSchema`, `UnionSchema` and `DynamicSchema` are absent for the same reason.
+  // `RecordSchema`, `UnionSchema` and `DynamicSchema` stay off `m` for bundle weight,
+  // since every property on `m` ships in every `m`-only bundle.
   /** Fixed positions, written in order with no count. */
   tuple: <const S extends readonly Schema<unknown>[]>(items: S): Schema<TupleOutput<S>> =>
     new TupleSchema(items),

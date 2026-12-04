@@ -135,7 +135,7 @@ type WireShape =
 
 /**
  * A whole document's shape. The definition table is a property of the document rather
- * than of any shape inside it: a `{ ref }` is only ever resolved against the top level , 
+ * than of any shape inside it: a `{ ref }` is only ever resolved against the top level,
  * and it is absent unless a cycle was found, so a schema without one keeps the signature,
  * and therefore the fingerprint, it already had.
  */
@@ -844,6 +844,7 @@ function toWireShape(document: JsonSchema): WireDocument {
   // and before the graph is minimized, so a spelling carrying the redundant marker and
   // one without it are the same graph by the time it is.
   const nulls = defNulls(defs);
+  if (!nulls.some(Boolean)) return canonicalDocument(root, defs);
   return canonicalDocument(
     dropDefNullable(root, nulls) as WireShape,
     defs.map((def) => dropDefNullable(def, nulls) as WireShape),
@@ -1014,7 +1015,7 @@ function wireShape(schema: JsonSchema, ctx: RefContext): WireShape {
           value: wireShape(asSchema(properties[key]), ctx),
         })),
         // Asks whether *shorn* must police extra properties, not whether the schema
-        // does. `false` means the vendor's own validate() already dealt with them , 
+        // does. `false` means the vendor's own validate() already dealt with them:
         // zod's `object` strips, `strictObject` refuses, both emit `false`. `undefined`
         // (arktype) passes them through, and a closed object has nowhere to put them.
         rejectUnknown: additional === undefined,
@@ -1024,7 +1025,7 @@ function wireShape(schema: JsonSchema, ctx: RefContext): WireShape {
     default: {
       // A node with no `type` and nothing structural left to read is `any`: `z.any()`,
       // `z.unknown()`, a bare `{}`. Combinators are excluded deliberately, so a shape
-      // carrying one is refused by name rather than quietly re-typed as a tagged blob , 
+      // carrying one is refused by name rather than quietly re-typed as a tagged blob:
       // "type undefined" told the caller nothing. A well-formed `$ref` returned at the
       // top of this function; it stays on the list to name the malformed spelling.
       if (schema.type === undefined) {
@@ -1499,15 +1500,21 @@ const directCache = new WeakMap<object, StandardBackedSchema<unknown>>();
 const structuredCache = new WeakMap<object, WeakMap<object, StandardBackedSchema<unknown>>>();
 
 /**
+ * Whether a value can carry own properties such as `~standard`. Functions are included
+ * because an ArkType schema is callable, and the Standard Schema specs constrain only
+ * the `~standard` property, not the host object.
+ */
+function canHoldProperties(value: unknown): value is object {
+  return value !== null && (typeof value === "object" || typeof value === "function");
+}
+
+/**
  * The one place a non-Standard-Schema argument is caught: every public entry point
  * funnels through `getCompiled`. Without it, reading `schema["~standard"]` throws a
  * raw TypeError naming an internal property.
  */
 function assertStandardSchema(schema: unknown): asserts schema is StandardSchemaV1 {
-  // `function` as well as `object`: an arktype schema is callable, and the spec
-  // constrains only the `~standard` property, not the host that carries it.
-  const holdsProperties =
-    schema !== null && (typeof schema === "object" || typeof schema === "function");
+  const holdsProperties = canHoldProperties(schema);
   if (holdsProperties && "~standard" in schema) return;
 
   // One template rather than a branch per diagnosis: three full sentences measured 154
@@ -1538,16 +1545,16 @@ function getCompiled(schema: StandardSchemaV1, structure?: Structure): StandardB
   assertStandardSchema(schema);
   // The structure argument gets the same gate as the schema, or a wrong shape here
   // surfaces as a raw TypeError from deep in the conversion, which points away from
-  // the fix. A Standard JSON Schema implementation and a plain document both pass.
+  // the fix. A Standard JSON Schema implementation (including callable ones such as
+  // ArkType) and a plain JSON Schema document both pass.
   if (structure !== undefined) {
-    const std =
-      typeof structure === "object" && structure !== null
-        ? (structure as { readonly "~standard"?: unknown })["~standard"]
-        : null;
+    const std = canHoldProperties(structure)
+      ? (structure as { readonly "~standard"?: unknown })["~standard"]
+      : null;
     if (
       std === null ||
       (std === undefined
-        ? !JSON_SCHEMA_KEYWORDS.some((keyword) => keyword in structure)
+        ? typeof structure !== "object" || !JSON_SCHEMA_KEYWORDS.some((keyword) => keyword in structure)
         : typeof std !== "object" || !("jsonSchema" in std))
     ) {
       throw new EncodeError(
@@ -1632,9 +1639,8 @@ export function unchecked(
   schemaOrCodec: StandardSchemaV1 | Schema<unknown>,
   structure?: Structure,
 ): Schema<unknown> {
-  // On the three-field zod person fixture in `bench/regression.mjs` that is 2.3x on
-  // encode and 3.7x on decode: once the structural half is generated code, validation is
-  // most of what is left.
+  // On the three-field zod person fixture in `bench/regression.mjs`, skipping validation
+  // avoids the vendor's parse pass once the structural half is generated code.
   const bare = codecOf(schemaOrCodec, structure)._structural;
   if (bare === undefined) {
     // Not a no-op return of the argument: an `m` schema really is already unchecked, but

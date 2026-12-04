@@ -721,7 +721,7 @@ describe("fuzz: allocation is bounded by input length, not by schema shape", () 
 
   it("allocates from the schema, not the input, for a fixed-count zero-width array", () => {
     // The one hole in the budget above, pinned rather than claimed shut. A fixed
-    // count is exempt from the zero-width refusal because it comes from the schema , 
+    // count is exempt from the zero-width refusal because it comes from the schema:
     // but `_minWidth` is then 0, so a *variable* container repeats that free
     // allocation once per byte and the "never more elements than bytes" invariant
     // stops holding. 101 bytes below yield 100,000 elements; the same schema with

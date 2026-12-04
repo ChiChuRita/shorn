@@ -371,7 +371,7 @@ describe("shorn core", () => {
       500_000,
     );
 
-    // Under the ceiling is still legal, and so is any element that costs a byte , 
+    // Under the ceiling is still legal, and so is any element that costs a byte:
     // that one the remaining-input check has always covered.
     expect(m.array(m.array(m.literal("x"), 900), 1000).decode(new Uint8Array(0))).toHaveLength(1000);
     expect(() => m.array(m.uint(), 1_000_000).decode(new Uint8Array(0))).toThrow(DecodeError);

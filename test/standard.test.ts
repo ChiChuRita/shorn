@@ -1749,6 +1749,19 @@ describe("Standard Schema adapter", () => {
       expect(error.path).toBe("user.note");
     });
 
+    it("descends into dynamic values for the failing field path", () => {
+      const Event = compile(z.object({ meta: z.any() }));
+      const nested = thrown(() =>
+        Event.encode({ meta: { items: [1, { bad: new Date() }] } }),
+      ) as EncodeError;
+      expect(nested.path).toBe("meta.items[1].bad");
+      expect(nested.message).toMatch(/Cannot encode Date as a dynamic value.* at meta\.items\[1\]\.bad$/);
+
+      // A rich type directly on the dynamic field blames the field itself, not a child.
+      const direct = thrown(() => Event.encode({ meta: new Set() })) as EncodeError;
+      expect(direct.path).toBe("meta");
+    });
+
     it("takes a validator failure's path from the validator, not from a walk", async () => {
       // The walk re-encoded the value the validator was handed, before it coerced
       // anything, so here it found `a` still a number and blamed it for the error `b`
@@ -1879,13 +1892,15 @@ describe("Standard Schema adapter", () => {
       // takes.
       const valibotSchema = v.object({ n: v.pipe(v.number(), v.integer()) });
       const structure = toStandardJsonSchema(valibotSchema);
-      for (const wrong of [{ structure }, { "~standard": {} }, 42, null]) {
+      for (const wrong of [{ structure }, { "~standard": {} }, 42, null, () => {}]) {
         expect(() => compile(valibotSchema, wrong as never)).toThrow(
           /second argument must be a Standard JSON Schema implementation/,
         );
       }
       expect(() => compile(valibotSchema, structure)).not.toThrow();
       expect(() => compile(valibotSchema, { type: "object" })).not.toThrow();
+      // Callable Standard JSON Schema implementations (such as ArkType) are valid structures too.
+      expect(() => compile(zodSchema, arkSchema)).not.toThrow();
     });
   });
 
